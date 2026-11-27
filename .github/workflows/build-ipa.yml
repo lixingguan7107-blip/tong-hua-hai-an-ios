@@ -52,8 +52,8 @@ jobs:
         run: |
           set -euo pipefail
           xcodebuild -project TongHuaHaiAn.xcodeproj -target TongHuaHaiAn -sdk iphoneos -configuration Release CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= 2>&1 | tee build.log
-          APP_PATH=$(find ~/Library/Developer/Xcode/DerivedData/TongHuaHaiAn-*/Build/Products/Release-iphoneos -name "TongHuaHaiAn.app" -type d | head -1)
-          test -n "$APP_PATH"
+          APP_PATH=$(find build/Release-iphoneos ~/Library/Developer/Xcode/DerivedData/TongHuaHaiAn-*/Build/Products/Release-iphoneos -maxdepth 1 -name "TongHuaHaiAn.app" -type d 2>/dev/null | head -1)
+          test -n "$APP_PATH" || { echo "ERROR: TongHuaHaiAn.app not found"; ls build/Release-iphoneos/ 2>/dev/null; ls ~/Library/Developer/Xcode/DerivedData/TongHuaHaiAn-*/Build/Products/Release-iphoneos/ 2>/dev/null; exit 1; }
           echo "APP_PATH=$APP_PATH" >> "$GITHUB_ENV"
           ls -la "$APP_PATH"
           codesign -dv "$APP_PATH" 2>&1 | head -5 || true
