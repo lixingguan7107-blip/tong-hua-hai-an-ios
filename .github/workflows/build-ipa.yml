@@ -1,0 +1,120 @@
+name: Build unsigned IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Xcode version
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Restore binary assets
+        run: |
+          set -euo pipefail
+          cd TongHuaHaiAn
+          for f in web/assets/*.wav.b64; do
+            base64 -D -i "$f" -o "${f%.b64}"
+            rm "$f"
+          done
+          base64 -D -i icon-master.png.b64 -o icon-master.png
+          rm icon-master.png.b64
+          ls -la web/assets/
+          file icon-master.png
+          for f in web/assets/*.wav; do
+            file "$f" | grep -q RIFF || { echo "BAD WAV $f"; exit 1; }
+          done
+
+      - name: Generate AppIcon sizes
+        run: |
+          set -euo pipefail
+          ICONSET=TongHuaHaiAn/Assets.xcassets/AppIcon.appiconset
+          SRC=TongHuaHaiAn/icon-master.png
+          mkdir -p "$ICONSET"
+          for s in 20 29 40 58 60 76 80 87 120 152 167 180 1024; do
+            sips -z $s $s "$SRC" --out "$ICONSET/AppIcon-$s.png" >/dev/null
+          done
+          ls -la "$ICONSET"
+          test "$(ls "$ICONSET"/AppIcon-*.png | wc -l | tr -d ' ')" = "13"
+
+      - name: Build unsigned app
+        run: |
+          set -euo pipefail
+          xcodebuild -project TongHuaHaiAn.xcodeproj -target TongHuaHaiAn -sdk iphoneos -configuration Release -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= 2>&1 | tee build.log
+          APP_PATH=$(find build -name "TongHuaHaiAn.app" -type d | head -1)
+          test -n "$APP_PATH"
+          echo "APP_PATH=$APP_PATH" >> "$GITHUB_ENV"
+          ls -la "$APP_PATH"
+          codesign -dv "$APP_PATH" 2>&1 | head -5 || true
+
+      - name: Package IPA
+        if: success()
+        run: |
+          set -euo pipefail
+          rm -rf Payload TongHuaHaiAn.ipa
+          mkdir Payload
+          cp -R "$APP_PATH" Payload/
+          if [ -e "Payload/TongHuaHaiAn.app/_CodeSignature" ]; then echo "ERROR: app is signed"; exit 1; fi
+          zip -r TongHuaHaiAn.ipa Payload >/dev/null
+          unzip -l TongHuaHaiAn.ipa
+          ls -lh TongHuaHaiAn.ipa
+          shasum -a 256 TongHuaHaiAn.ipa
+
+      - name: Upload IPA artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: TongHuaHaiAn-unsigned-ipa
+          path: TongHuaHaiAn.ipa
+          if-no-files-found: error
+
+      - name: Publish result to dist branch
+        if: always()
+        run: |
+          set -euo pipefail
+          OUTCOME="FAILURE"
+          [ -f TongHuaHaiAn.ipa ] && OUTCOME="SUCCESS"
+          rm -rf dist-work
+          mkdir dist-work
+          {
+            echo "outcome=$OUTCOME"
+            echo "run=${{ github.run_number }}"
+            echo "sha=${{ github.sha }}"
+            if [ "$OUTCOME" = "SUCCESS" ]; then
+              echo "ipa_sha256=$(shasum -a 256 TongHuaHaiAn.ipa | cut -d' ' -f1)"
+              echo "ipa_size=$(stat -f%z TongHuaHaiAn.ipa)"
+            fi
+            echo "--- build.log tail ---"
+            tail -n 120 build.log 2>/dev/null || echo "(no build log)"
+          } > dist-work/build-status.txt
+          if [ "$OUTCOME" = "SUCCESS" ]; then
+            split -b 524288 TongHuaHaiAn.ipa dist-work/ipa-chunk-
+            (cd dist-work && for f in ipa-chunk-*; do base64 -i "$f" -o "$f.b64"; rm "$f"; done)
+            {
+              echo "ipa_sha256=$(shasum -a 256 TongHuaHaiAn.ipa | cut -d' ' -f1)"
+              echo "ipa_size=$(stat -f%z TongHuaHaiAn.ipa)"
+              echo "chunk_bytes=524288"
+              echo "chunks=$(ls dist-work/ipa-chunk-*.b64 | wc -l | tr -d ' ')"
+              ls dist-work/ipa-chunk-*.b64 | xargs -n1 basename | sort
+            } > dist-work/manifest.txt
+          fi
+          rm -rf dist-clone
+          git clone -q "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" dist-clone
+          cd dist-clone
+          git checkout -q --orphan dist
+          git rm -rf -q . || true
+          cp ../dist-work/* .
+          git add -A
+          git -c user.name="github-actions[bot]" -c user.email="github-actions[bot]@users.noreply.github.com" commit -qm "IPA build #${{ github.run_number }}: $OUTCOME"
+          git push -q -f origin dist
